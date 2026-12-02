@@ -4,7 +4,9 @@ on:
   pull_request:
     types: [opened, ready_for_review]
 
-engine: copilot
+engine:
+  id: copilot
+  model: gpt-6-luna
 
 permissions:
   contents: read
@@ -12,6 +14,7 @@ permissions:
   copilot-requests: write
 
 safe-outputs:
+  threat-detection: false
   update-pull-request:
     title: false
     body: true
