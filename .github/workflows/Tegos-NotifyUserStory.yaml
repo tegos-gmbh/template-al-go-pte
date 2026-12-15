@@ -1,0 +1,147 @@
+name: 'Tegos - Notify User Story'
+run-name: 'Notify user stories after ${{ github.event.workflow_run.display_title }}'
+
+on:
+  workflow_run:
+    workflows: [ 'Create release' ]
+    types: [ completed ]
+
+permissions:
+  contents: read
+  issues: write
+  pages: read
+  pull-requests: read
+
+concurrency:
+  group: notify-user-story-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  NotifyUserStory:
+    if: ${{ github.event.workflow_run.conclusion == 'success' }}
+    runs-on: [ ubuntu-latest ]
+    steps:
+      - name: Notify assigned user story owners
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const runTitlePrefix = 'Create release - Version ';
+            const runTitle = context.payload.workflow_run.display_title;
+            if (!runTitle?.startsWith(runTitlePrefix)) {
+              core.setFailed(`Cannot determine the release tag from workflow run title '${runTitle}'.`);
+              return;
+            }
+
+            const tagName = runTitle.slice(runTitlePrefix.length).trim();
+            if (!tagName) {
+              core.setFailed(`Workflow run title '${runTitle}' does not contain a release tag.`);
+              return;
+            }
+
+            const { data: release } = await github.rest.repos.getReleaseByTag({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              tag: tagName,
+            });
+            const commitish = release.target_commitish;
+            const marker = `<!-- tegos-release-notification:${release.id} -->`;
+
+            let changelogUrl = release.html_url;
+            try {
+              const { data: pages } = await github.rest.repos.getPages({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+              });
+              const pagesUrl = pages.html_url.endsWith('/') ? pages.html_url : `${pages.html_url}/`;
+              changelogUrl = new URL('CHANGELOG.html', pagesUrl).toString();
+            } catch (error) {
+              if (error.status !== 404) {
+                throw error;
+              }
+              core.warning('GitHub Pages is not enabled. Linking to the release notes instead of the generated changelog.');
+            }
+
+            const pullRequests = await github.paginate(
+              github.rest.repos.listPullRequestsAssociatedWithCommit,
+              {
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                commit_sha: commitish,
+                per_page: 100,
+              }
+            );
+            const mergedPullRequests = pullRequests
+              .filter(pullRequest => pullRequest.merged_at)
+              .sort((left, right) => {
+                const leftMatches = left.merge_commit_sha === commitish ? 1 : 0;
+                const rightMatches = right.merge_commit_sha === commitish ? 1 : 0;
+                return rightMatches - leftMatches ||
+                  new Date(right.merged_at) - new Date(left.merged_at);
+              });
+
+            if (mergedPullRequests.length === 0) {
+              core.notice(`No merged pull request is associated with commit '${commitish}'.`);
+              return;
+            }
+
+            const pullRequest = mergedPullRequests[0];
+            const result = await github.graphql(
+              `query($owner: String!, $repo: String!, $number: Int!) {
+                repository(owner: $owner, name: $repo) {
+                  pullRequest(number: $number) {
+                    closingIssuesReferences(first: 50) {
+                      nodes {
+                        number
+                        assignees(first: 20) {
+                          nodes {
+                            login
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }`,
+              {
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                number: pullRequest.number,
+              }
+            );
+            const issues = result.repository.pullRequest.closingIssuesReferences.nodes;
+
+            if (issues.length === 0) {
+              core.notice(`Pull request #${pullRequest.number} has no linked user story.`);
+              return;
+            }
+
+            for (const issue of issues) {
+              const comments = await github.paginate(github.rest.issues.listComments, {
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: issue.number,
+                per_page: 100,
+              });
+              if (comments.some(comment => comment.body?.includes(marker))) {
+                core.info(`User story #${issue.number} was already notified for release '${release.tag_name}'.`);
+                continue;
+              }
+
+              const mentions = issue.assignees.nodes
+                .map(assignee => `@${assignee.login}`)
+                .join(' ');
+              const message = [
+                marker,
+                `🎉 ${mentions ? `${mentions} ` : ''}Es gibt für diese Userstory ein Release! 🎉`,
+                '',
+                `[Changelog ansehen](${changelogUrl})`,
+              ].join('\n');
+
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: issue.number,
+                body: message,
+              });
+              core.info(`Notified user story #${issue.number} about release '${release.tag_name}'.`);
+            }
