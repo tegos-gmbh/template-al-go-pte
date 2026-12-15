@@ -24,3 +24,7 @@ cache_*
 /aw/logs/
 /.github/aw/logs/
 /.github/aw/updates/
+
+# Claude Code (lokal)
+CLAUDE.local.md
+.claude/settings.local.json

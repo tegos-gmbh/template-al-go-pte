@@ -43,6 +43,10 @@
       {
         "sourceFolder": ".github/workflows",
         "filter": "copilot-code-review.yml"
+      },
+      {
+        "sourceFolder": ".claude",
+        "filter": "CLAUDE.md"
       }
     ]
   }
