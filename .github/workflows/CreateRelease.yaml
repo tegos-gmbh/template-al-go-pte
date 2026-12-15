@@ -102,6 +102,7 @@ jobs:
     runs-on: [ windows-latest ]
     outputs:
       artifacts: ${{ steps.determineArtifactsForRelease.outputs.artifacts }}
+      releaseId: ${{ steps.createrelease.outputs.releaseId }}
       uploadUrl: ${{ steps.createrelease.outputs.uploadUrl }}
       commitish: ${{ steps.determineArtifactsForRelease.outputs.commitish }}
       releaseVersion: ${{ steps.createreleasenotes.outputs.releaseVersion }}
@@ -194,8 +195,9 @@ jobs:
               target_commitish: process.env.commitish
             });
             const {
-              data: { html_url: htmlUrl, upload_url: uploadUrl }
+              data: { id: releaseId, html_url: htmlUrl, upload_url: uploadUrl }
             } = createReleaseResponse;
+            core.setOutput('releaseId', releaseId);
             core.setOutput('uploadUrl', uploadUrl);
 
   UploadArtifacts:
