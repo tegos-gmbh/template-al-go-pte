@@ -152,12 +152,20 @@ jobs:
           RELEASE_TAG: ${{ steps.version.outputs.tag }}
           RELEASE_NAME: ${{ steps.version.outputs.releaseName }}
           TARGET_REF: ${{ github.event.workflow_run.head_branch }}
+          HAS_GHTOKENWORKFLOW: ${{ secrets.GHTOKENWORKFLOW != '' }}
         with:
+          # A run dispatched with GITHUB_TOKEN does not trigger follow-up workflow_run
+          # workflows (e.g. 'Tegos - Notify User Story'), so dispatch with GHTOKENWORKFLOW.
+          github-token: ${{ secrets.GHTOKENWORKFLOW || github.token }}
           script: |
             const workflowId = process.env.RELEASE_WORKFLOW;
             const ref = process.env.TARGET_REF;
             const tag = process.env.RELEASE_TAG;
             const name = process.env.RELEASE_NAME;
+
+            if (process.env.HAS_GHTOKENWORKFLOW !== 'true') {
+              core.warning("Secret 'GHTOKENWORKFLOW' is not available. Dispatching with GITHUB_TOKEN, so 'Tegos - Notify User Story' will not run after the release.");
+            }
 
             if (!tag || !name) {
               core.setFailed(`Missing release version inputs (tag='${tag}', name='${name}').`);
