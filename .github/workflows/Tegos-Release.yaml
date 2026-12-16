@@ -149,29 +149,6 @@ jobs:
       # workflows (e.g. 'Tegos - Notify User Story'), so dispatch with GHTOKENWORKFLOW.
       # Like AL-Go, GHTOKENWORKFLOW may be a PAT or a GitHub App as JSON
       # ({"GitHubAppClientId":"...","PrivateKey":"..."}).
-      - name: Determine GHTOKENWORKFLOW type
-        id: tokentype
-        if: ${{ steps.gate.outputs.enabled == 'true' }}
-        shell: bash
-        env:
-          GHTOKENWORKFLOW: ${{ secrets.GHTOKENWORKFLOW }}
-        run: |
-          if [ -z "$GHTOKENWORKFLOW" ]; then
-            echo "type=none" >> "$GITHUB_OUTPUT"
-          elif jq -e 'type == "object" and has("GitHubAppClientId") and has("PrivateKey")' <<< "$GHTOKENWORKFLOW" > /dev/null 2>&1; then
-            echo "type=app" >> "$GITHUB_OUTPUT"
-          else
-            echo "type=pat" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Create GitHub App token
-        id: apptoken
-        if: ${{ steps.gate.outputs.enabled == 'true' && steps.tokentype.outputs.type == 'app' }}
-        uses: actions/create-github-app-token@v2
-        with:
-          app-id: ${{ fromJson(secrets.GHTOKENWORKFLOW).GitHubAppClientId }}
-          private-key: ${{ fromJson(secrets.GHTOKENWORKFLOW).PrivateKey }}
-
       - name: Trigger CreateRelease
         if: ${{ steps.gate.outputs.enabled == 'true' }}
         uses: actions/github-script@v7
@@ -179,26 +156,91 @@ jobs:
           RELEASE_TAG: ${{ steps.version.outputs.tag }}
           RELEASE_NAME: ${{ steps.version.outputs.releaseName }}
           TARGET_REF: ${{ github.event.workflow_run.head_branch }}
-          HAS_GHTOKENWORKFLOW: ${{ steps.tokentype.outputs.type != 'none' }}
+          GHTOKENWORKFLOW: ${{ secrets.GHTOKENWORKFLOW }}
         with:
-          github-token: ${{ steps.tokentype.outputs.type == 'app' && steps.apptoken.outputs.token || steps.tokentype.outputs.type == 'pat' && secrets.GHTOKENWORKFLOW || github.token }}
           script: |
+            const crypto = require('crypto');
+
             const workflowId = process.env.RELEASE_WORKFLOW;
             const ref = process.env.TARGET_REF;
             const tag = process.env.RELEASE_TAG;
             const name = process.env.RELEASE_NAME;
-
-            if (process.env.HAS_GHTOKENWORKFLOW !== 'true') {
-              core.warning("Secret 'GHTOKENWORKFLOW' is not available. Dispatching with GITHUB_TOKEN, so 'Tegos - Notify User Story' will not run after the release.");
-            }
 
             if (!tag || !name) {
               core.setFailed(`Missing release version inputs (tag='${tag}', name='${name}').`);
               return;
             }
 
+            // Bring the private key into a valid PEM format. Secrets set via the web UI or
+            // copied from JSON often contain literal '\n' or spaces instead of line breaks.
+            function normalizePem(key) {
+              let pem = String(key).replace(/\\n/g, '\n').replace(/\r/g, '').trim();
+              if (!pem.startsWith('-----BEGIN')) {
+                const decoded = Buffer.from(pem, 'base64').toString('utf8').trim();
+                if (decoded.startsWith('-----BEGIN')) {
+                  pem = decoded;
+                }
+              }
+              const match = /^-----BEGIN ([A-Z ]+)-----([\s\S]*?)-----END \1-----$/.exec(pem);
+              if (!match) {
+                throw new Error("The PrivateKey in secret 'GHTOKENWORKFLOW' is not a PEM key.");
+              }
+              const body = match[2].replace(/\s+/g, '').match(/.{1,64}/g).join('\n');
+              return `-----BEGIN ${match[1]}-----\n${body}\n-----END ${match[1]}-----\n`;
+            }
+
+            async function getAppInstallationToken(clientId, privateKey) {
+              const now = Math.floor(Date.now() / 1000);
+              const encode = value => Buffer.from(JSON.stringify(value)).toString('base64url');
+              const unsignedJwt = `${encode({ alg: 'RS256', typ: 'JWT' })}.${encode({ iat: now - 60, exp: now + 540, iss: clientId })}`;
+              const signature = crypto.createSign('RSA-SHA256').update(unsignedJwt).sign(normalizePem(privateKey), 'base64url');
+
+              const appClient = new github.constructor({ auth: `${unsignedJwt}.${signature}` });
+              const { data: installation } = await appClient.rest.apps.getRepoInstallation({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+              });
+              const { data } = await appClient.rest.apps.createInstallationAccessToken({
+                installation_id: installation.id,
+                repositories: [context.repo.repo],
+              });
+              return data.token;
+            }
+
+            // A run dispatched with GITHUB_TOKEN does not trigger follow-up workflow_run
+            // workflows (e.g. 'Tegos - Notify User Story'), so dispatch with GHTOKENWORKFLOW.
+            async function getDispatchClient() {
+              const secret = (process.env.GHTOKENWORKFLOW || '').trim();
+              if (!secret) {
+                core.warning("Secret 'GHTOKENWORKFLOW' is not available. Dispatching with GITHUB_TOKEN, so 'Tegos - Notify User Story' will not run after the release.");
+                return github;
+              }
+
+              let appCredentials;
+              try {
+                const parsed = JSON.parse(secret);
+                if (parsed?.GitHubAppClientId && parsed?.PrivateKey) {
+                  appCredentials = parsed;
+                }
+              } catch {
+                // Not JSON: the secret is a personal access token.
+              }
+
+              if (!appCredentials) {
+                core.info("Dispatching with the personal access token from 'GHTOKENWORKFLOW'.");
+                return new github.constructor({ auth: secret });
+              }
+
+              const token = await getAppInstallationToken(appCredentials.GitHubAppClientId, appCredentials.PrivateKey);
+              core.setSecret(token);
+              core.info("Dispatching with a GitHub App token from 'GHTOKENWORKFLOW'.");
+              return new github.constructor({ auth: token });
+            }
+
+            const dispatchClient = await getDispatchClient();
+
             core.info(`Dispatching '${workflowId}' | tag='${tag}' name='${name}' ref='${ref}'`);
-            await github.rest.actions.createWorkflowDispatch({
+            await dispatchClient.rest.actions.createWorkflowDispatch({
               owner: context.repo.owner,
               repo: context.repo.repo,
               workflow_id: workflowId,
